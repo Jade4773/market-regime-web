@@ -193,8 +193,7 @@ def render_market_card(item: dict[str, Any]) -> None:
               <p>{data_meta_text(item)}</p>
             </div>
             <div class="badge-stack">
-              {data_source_badge(item)}
-              {ftd_badge(ftd_status)}
+              {data_source_badge(item)}{ftd_badge(ftd_status)}
               <span class="regime-badge" style="{badge_style(item["regime"])}">{item["regime"]}</span>
             </div>
           </div>
@@ -315,8 +314,7 @@ def render_consensus_card(item: dict[str, Any]) -> None:
               <p>{data_meta_text(item)}</p>
             </div>
             <div class="badge-stack">
-              {data_source_badge(item)}
-              {ftd_badge(ftd_display_status(item))}
+              {data_source_badge(item)}{ftd_badge(ftd_display_status(item))}
               <span class="regime-badge" style="{badge_style(consensus["opinion"])}">{consensus["opinion"]}</span>
             </div>
           </div>

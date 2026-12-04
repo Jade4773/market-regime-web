@@ -4,7 +4,12 @@ from unittest.mock import patch
 import pandas as pd
 
 from market_pulse.rules import find_active_market_cycle
-from market_pulse.ui import ftd_display_status, render_ftd_overview
+from market_pulse.ui import (
+    ftd_display_status,
+    render_consensus_card,
+    render_ftd_overview,
+    render_market_card,
+)
 
 
 def cycle_frame(*later_rows):
@@ -87,3 +92,38 @@ class FtdMonitorTest(unittest.TestCase):
         self.assertIn("50일선 이탈", html)
         self.assertNotIn("나스닥종합", html)
         self.assertNotIn("ftd-monitor fresh", html)
+
+    def test_cards_without_ftd_keep_the_badge_stack_in_one_html_block(self):
+        item = {
+            "ticker": "^IXIC",
+            "name": "나스닥종합",
+            "last_date": "2026-07-17",
+            "close": 25000,
+            "change_pct": 0.1,
+            "regime": "매도/방어",
+            "explanation": "유효 FTD 없음",
+            "score": 24,
+            "consensus": {"opinion": "매도/방어", "explanation": "방어 우세", "score": 24},
+            "signals": {},
+            "volume_change_pct": 1,
+            "volume_ticker": "^IXIC",
+            "distribution_count": 0,
+            "distribution_cluster_count": 0,
+            "distribution_clustered": False,
+            "ma50": 24500,
+            "follow_through": None,
+        }
+        for render in (render_consensus_card, render_market_card):
+            with (
+                self.subTest(card=render.__name__),
+                patch("market_pulse.ui.st.markdown") as markdown,
+                patch("market_pulse.ui.st.caption"),
+                patch("market_pulse.ui.render_signal_jump_buttons"),
+            ):
+                render(item)
+
+                html = markdown.call_args.args[0]
+                stack = html.split('<div class="badge-stack">', 1)[1].split("</div>", 1)[0]
+                self.assertTrue(all(line.strip() for line in stack.strip().splitlines()))
+                self.assertIn('class="regime-badge"', stack)
+                self.assertNotIn('class="ftd-badge', stack)
