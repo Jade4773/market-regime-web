@@ -23,6 +23,7 @@ from market_pulse.products import (
     ETF_STOP_LOSS_PCT,
     build_etf_market_summary,
     build_etf_recommendations,
+    fetch_kofia_els_products,
     fetch_public_els_products,
 )
 
@@ -36,13 +37,21 @@ TAB_LABELS = {
 }
 
 APP_VERSION = "holding-exit-v3-label-guide"
-ELS_CACHE_VERSION = "els-score-top5-v3"
+ELS_CACHE_VERSION = "els-lookup-v4"
 ELS_FRONT_COLUMNS = ["ELS 점수", "상품명", "쿠폰", "기초자산"]
 
 
 @st.cache_data(ttl=DEFAULT_CACHE_SECONDS, show_spinner=False)
+def get_kofia_els_products(cache_version: str) -> dict[str, Any]:
+    return fetch_kofia_els_products()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def get_els_products(cache_version: str) -> dict[str, Any]:
-    return fetch_public_els_products()
+    primary = get_kofia_els_products(cache_version)
+    if primary.get("unavailable"):
+        get_kofia_els_products.clear(cache_version)
+    return fetch_public_els_products(primary)
 
 
 def format_number(value: float | int | None, digits: int = 2) -> str:
@@ -1276,22 +1285,20 @@ def render_els_products_section() -> None:
         els = get_els_products(ELS_CACHE_VERSION)
 
     items = els.get("items", [])
-    if els.get("api_status"):
-        st.caption(f"데이터 확인: {els['api_status']}")
+    if els.get("coverage") == "partial":
+        st.warning(f"{els['primary_status']} 현재 확인된 보조 출처의 상품만 표시합니다.")
+    elif els.get("coverage") == "unavailable":
+        st.warning(
+            f"{els['status']} 보조 출처에서도 청약 상품을 확인하지 못했습니다. "
+            "현재 청약 가능 여부는 아래 공식 공시 화면에서 확인할 수 있습니다."
+        )
     if items:
         st.caption(f"{els.get('status', '공개 비교공시 기준')} · 점수 상위 {len(items)}개만 표시")
         if els.get("issuer_summary"):
             st.caption(f"후보군 증권사별: {els['issuer_summary']}")
         st.dataframe(prioritize_els_columns(items), hide_index=True, use_container_width=True)
-    else:
-        st.info(
-            "자동으로 판독 가능한 지수형 ELS 청약 상품이 없습니다. "
-            f"사유: {els.get('status', '확인 불가')}"
-        )
-        st.caption(
-            "금융투자협회 비교공시는 증권사에서 직접 청약 가능한 공모 ELS·DLS·ELB·DLB를 모아 보여줍니다. "
-            "자동 판독이 실패하거나 청약 시간이 끝난 경우에는 아래 공식 화면에서 직접 확인하세요."
-        )
+    elif els.get("coverage") != "unavailable":
+        st.info(els["status"])
 
     link_cols = st.columns(3)
     with link_cols[0]:

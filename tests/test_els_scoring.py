@@ -1,7 +1,12 @@
 import unittest
-from unittest.mock import patch
+from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock, patch
+
+from requests import ConnectTimeout
 
 from market_pulse.products import (
+    fetch_kofia_els_products,
+    fetch_public_els_products,
     infer_underlyings,
     kofia_row_to_product,
     score_els_coupon,
@@ -81,14 +86,61 @@ class ElsScoringTest(unittest.TestCase):
             "val22": "KR6NH0006X95",
             "val23": "-100",
         }
-        with patch(
+        with patch("market_pulse.products.datetime", wraps=datetime) as clock, patch(
             "market_pulse.products.fetch_detail_underlyings",
             return_value="KOSPI200 Index, KOSDAQ150 Index",
         ):
+            clock.now.return_value = datetime(2026, 8, 26, tzinfo=timezone(timedelta(hours=9)))
             product = kofia_row_to_product(vals)
 
         self.assertIsNotNone(product)
         self.assertEqual(product["기초자산"], "KOSPI200 Index, KOSDAQ150 Index")
+
+
+class ElsAvailabilityTest(unittest.TestCase):
+    def test_kofia_retries_timeout_and_accepts_confirmed_empty_list(self):
+        response = Mock(
+            content=b"<root><message><DISDlsListDTO><dbio_total_count_>0</dbio_total_count_>"
+            b"</DISDlsListDTO></message></root>"
+        )
+        with patch("market_pulse.products.requests.post", side_effect=[ConnectTimeout(), response]) as post:
+            result = fetch_kofia_els_products()
+
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(result["items"], [])
+        self.assertFalse(result.get("unavailable"))
+        with patch("market_pulse.products.fetch_mirae_els_products") as fallback:
+            self.assertEqual(fetch_public_els_products(result), result)
+            fallback.assert_not_called()
+
+    def test_kofia_rejects_unexpected_response_as_unavailable(self):
+        with patch("market_pulse.products.requests.post", return_value=Mock(content=b"<html/>")):
+            result = fetch_kofia_els_products()
+
+        self.assertTrue(result["unavailable"])
+
+    def test_public_lookup_distinguishes_unavailable_and_partial_results(self):
+        with patch(
+            "market_pulse.products.requests.post",
+            side_effect=ConnectTimeout("internal network details"),
+        ) as post:
+            primary = fetch_kofia_els_products()
+
+        self.assertEqual(post.call_count, 2)
+        self.assertNotIn("internal network details", primary["status"])
+        with (
+            patch("market_pulse.products.fetch_els_products_from_configured_kis_api", return_value={"items": []}),
+            patch("market_pulse.products.fetch_mirae_els_products", return_value={"items": []}),
+            patch("market_pulse.products.fetch_hmsec_els_products", return_value={"items": []}),
+            patch("market_pulse.products.fetch_daishin_els_products", return_value={"items": []}) as last_source,
+        ):
+            self.assertEqual(fetch_public_els_products(primary)["coverage"], "unavailable")
+            last_source.return_value = {"items": [{"상품명": "테스트 ELS"}], "status": "대신증권"}
+            result = fetch_public_els_products(primary)
+
+        self.assertEqual(result["coverage"], "partial")
+        self.assertEqual(result["status"], "대신증권")
+        self.assertEqual(result["primary_status"], primary["status"])
 
 
 if __name__ == "__main__":

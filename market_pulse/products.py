@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -33,6 +34,7 @@ KOFIA_ELS_PAGE_URL = (
     "&divisionId=MDIS04007001000000&serviceId=SDIS04007001000"
 )
 KOFIA_ELS_SERVICE_URL = "https://dis.kofia.or.kr/proframeWeb/XMLSERVICES/"
+ELS_REQUEST_TIMEOUT = (4, 8)
 KOFIA_DISCLOSURE_HOME_URL = "https://dis.kofia.or.kr/"
 MIRAE_ELS_SEARCH_URL = "https://securities.miraeasset.com/hks/hks4023/n01.do?bbsCode=dls"
 MIRAE_ELS_AJAX_URL = "https://securities.miraeasset.com/hks/hks4022/a01.json"
@@ -678,27 +680,22 @@ class TableTextParser(HTMLParser):
             self._current_cell.append(data)
 
 
-def fetch_public_els_products() -> dict[str, Any]:
-    attempts = []
+def fetch_public_els_products(kofia_result: dict[str, Any] | None = None) -> dict[str, Any]:
+    primary = fetch_kofia_els_products() if kofia_result is None else kofia_result
+    if not primary.get("unavailable"):
+        return primary
+
     for fetcher in [
-        fetch_kofia_els_products,
         fetch_els_products_from_configured_kis_api,
         fetch_mirae_els_products,
         fetch_hmsec_els_products,
         fetch_daishin_els_products,
     ]:
         result = fetcher()
-        attempts.append(result.get("status", fetcher.__name__))
         if result.get("items"):
-            result["api_status"] = "금투협 비교공시를 우선 확인하고, 실패 시 공개 증권사 화면을 보조로 확인합니다."
-            return result
+            return {**result, "coverage": "partial", "primary_status": primary["status"]}
 
-    result = empty_els_result(
-        "공개 소스에서 현재 청약 가능한 순수 지수형 ELS를 찾지 못했습니다. "
-        f"확인 결과: {' / '.join(attempts[:4])}"
-    )
-    result["api_status"] = "금투협, 한국투자 별도 API 설정, 미래에셋, 현대차증권, 대신증권 순서로 확인"
-    return result
+    return {**primary, "coverage": "unavailable"}
 
 
 def fetch_kis_els_products() -> dict[str, Any]:
@@ -720,23 +717,38 @@ def fetch_kofia_els_products() -> dict[str, Any]:
         "</DISDlsDTO>"
         "</message>"
     )
-    try:
-        response = requests.post(
-            KOFIA_ELS_SERVICE_URL,
-            data=request_xml.encode("utf-8"),
-            headers={
-                "Content-Type": "text/xml; charset=UTF-8",
-                "User-Agent": "Mozilla/5.0",
-                "Referer": KOFIA_ELS_PAGE_URL,
-            },
-            timeout=20,
-            verify=False,
-        )
-        response.raise_for_status()
-    except Exception as exc:
-        return empty_els_result(f"금투협 비교공시 호출 실패: {exc}", source_url=KOFIA_ELS_PAGE_URL)
+    for attempt in range(2):
+        try:
+            response = requests.post(
+                KOFIA_ELS_SERVICE_URL,
+                data=request_xml.encode("utf-8"),
+                headers={
+                    "Content-Type": "text/xml; charset=UTF-8",
+                    "User-Agent": "Mozilla/5.0",
+                    "Referer": KOFIA_ELS_PAGE_URL,
+                },
+                timeout=ELS_REQUEST_TIMEOUT,
+                verify=False,
+            )
+            response.raise_for_status()
+            break
+        except requests.Timeout as exc:
+            if attempt == 0:
+                continue
+            return els_fetch_failure(
+                "금투협 비교공시 응답 시간이 초과됐습니다.", KOFIA_ELS_PAGE_URL, exc,
+            )
+        except requests.RequestException as exc:
+            return els_fetch_failure(
+                "금투협 비교공시 서버에 연결하지 못했습니다.", KOFIA_ELS_PAGE_URL, exc,
+            )
 
-    products, stats = kofia_xml_to_els_products(response.content)
+    try:
+        products, stats = kofia_xml_to_els_products(response.content)
+    except (ET.ParseError, ValueError) as exc:
+        return els_fetch_failure(
+            "금투협 비교공시 응답을 확인할 수 없습니다.", KOFIA_ELS_PAGE_URL, exc,
+        )
     if not products:
         return empty_els_result(
             (
@@ -761,13 +773,15 @@ def fetch_kofia_els_products() -> dict[str, Any]:
 
 
 def kofia_xml_to_els_products(xml_bytes: bytes) -> tuple[list[dict[str, str]], dict[str, int]]:
-    products: list[dict[str, str]] = []
-    try:
-        root = ET.fromstring(xml_bytes)
-    except ET.ParseError:
-        return [], {"rows": 0, "matched": 0}
+    root = ET.fromstring(xml_bytes)
+    listing = root.find(".//DISDlsListDTO")
+    if listing is None:
+        raise ValueError("KOFIA subscription list missing")
+    rows = listing.findall("DISDlsDTO")
+    if not rows and clean_text(listing.findtext("dbio_total_count_")) != "0":
+        raise ValueError("KOFIA response has no confirmed empty list")
 
-    rows = root.findall(".//DISDlsDTO")
+    products: list[dict[str, str]] = []
     for row in rows:
         vals = {child.tag: clean_text(child.text) for child in row}
         product = kofia_row_to_product(vals)
@@ -778,6 +792,8 @@ def kofia_xml_to_els_products(xml_bytes: bytes) -> tuple[list[dict[str, str]], d
 
 
 def kofia_row_to_product(vals: dict[str, str]) -> dict[str, str] | None:
+    if not is_subscription_current(vals.get("val16"), vals.get("val17"), vals.get("val21")):
+        return None
     name = vals.get("val6", "")
     detail_link = vals.get("val20", "")
     expected_underlying_count = parse_int(vals.get("val7"))
@@ -791,9 +807,6 @@ def kofia_row_to_product(vals: dict[str, str]) -> dict[str, str] | None:
     row_text = " ".join([name, underlyings, structure])
     if not looks_like_open_index_els(row_text, underlyings=underlyings):
         return None
-    if not is_subscription_current(vals.get("val16"), vals.get("val17"), vals.get("val21")):
-        return None
-
     return {
         "증권사": vals.get("val4", "-"),
         "상품명": name or "-",
@@ -868,7 +881,9 @@ def fetch_els_products_from_configured_kis_api() -> dict[str, Any]:
     params_json = os.getenv("KIS_ELS_PRODUCTS_PARAMS_JSON", "{}")
     try:
         params = json.loads(params_json)
-    except json.JSONDecodeError:
+        if not isinstance(params, dict):
+            raise ValueError("Expected an object")
+    except ValueError:
         return {
             "attempted": True,
             "items": [],
@@ -879,9 +894,8 @@ def fetch_els_products_from_configured_kis_api() -> dict[str, Any]:
         payload, _ = kis_get(path, tr_id, {str(k): str(v) for k, v in params.items()})
     except Exception as exc:
         return {
+            **els_fetch_failure("한국투자 ELS API 호출에 실패했습니다.", KOFIA_ELS_PAGE_URL, exc),
             "attempted": True,
-            "items": [],
-            "status": f"한국투자 ELS API 호출 실패: {exc}",
         }
 
     rows = payload.get("output") or payload.get("output1") or payload.get("output2") or []
@@ -963,18 +977,21 @@ def fetch_mirae_els_products() -> dict[str, Any]:
                 "Referer": MIRAE_ELS_SEARCH_URL,
                 "X-Requested-With": "XMLHttpRequest",
             },
-            timeout=15,
+            timeout=ELS_REQUEST_TIMEOUT,
         )
         response.raise_for_status()
-    except Exception as exc:
-        return empty_els_result(f"미래에셋 공개 ELS 조회 실패: {exc}", source_url=MIRAE_ELS_SEARCH_URL)
+    except requests.RequestException as exc:
+        return els_fetch_failure("미래에셋 공개 ELS 조회에 실패했습니다.", MIRAE_ELS_SEARCH_URL, exc)
 
     try:
         payload = response.json()
     except ValueError:
         return empty_els_result("미래에셋 공개 ELS 응답을 JSON으로 읽지 못했습니다.", source_url=MIRAE_ELS_SEARCH_URL)
 
-    products = mirae_rows_to_els_products(payload.get("grid01") or [])
+    rows = payload.get("grid01") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        return empty_els_result("미래에셋 공개 ELS 목록을 읽지 못했습니다.", source_url=MIRAE_ELS_SEARCH_URL)
+    products = mirae_rows_to_els_products(rows)
     if not products:
         return empty_els_result("미래에셋 공개 검색에서 현재 청약 가능한 순수 지수형 ELS가 없습니다.", source_url=MIRAE_ELS_SEARCH_URL)
 
@@ -1039,11 +1056,11 @@ def fetch_daishin_els_products() -> dict[str, Any]:
 
 def fetch_html_els_products(url: str, issuer: str, empty_message: str) -> dict[str, Any]:
     try:
-        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        response = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=ELS_REQUEST_TIMEOUT)
         response.raise_for_status()
         response.encoding = response.apparent_encoding or response.encoding
-    except Exception as exc:
-        return empty_els_result(f"{issuer} 공개 청약 표 호출 실패: {exc}", source_url=url)
+    except requests.RequestException as exc:
+        return els_fetch_failure(f"{issuer} 공개 청약 표 조회에 실패했습니다.", url, exc)
 
     products = parse_els_products(response.text, issuer=issuer)
     if not products:
@@ -1058,6 +1075,11 @@ def fetch_html_els_products(url: str, issuer: str, empty_message: str) -> dict[s
         "guide_url": url,
         "notice_url": DART_DERIVATIVE_URL,
     }
+
+
+def els_fetch_failure(message: str, source_url: str, exc: Exception) -> dict[str, Any]:
+    logging.getLogger(__name__).warning("%s (%s)", message, type(exc).__name__)
+    return {**empty_els_result(message, source_url=source_url), "unavailable": True}
 
 
 def empty_els_result(reason: str, *, source_url: str = KOFIA_ELS_PAGE_URL) -> dict[str, Any]:
