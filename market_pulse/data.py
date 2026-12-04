@@ -14,7 +14,7 @@ import requests
 from market_pulse.rules import analyze_index
 
 
-SNAPSHOT_SCHEMA_VERSION = 18
+SNAPSHOT_SCHEMA_VERSION = 19
 DEFAULT_CACHE_SECONDS = 60 * 60
 
 

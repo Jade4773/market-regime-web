@@ -152,13 +152,33 @@ def card_explanation(item: dict[str, Any]) -> str:
     return item["explanation"]
 
 
+def ftd_display_status(item: dict[str, Any]) -> tuple[str, str] | None:
+    ftd = item.get("follow_through")
+    if item.get("error") or not ftd or not ftd.get("is_active"):
+        return None
+    provisional_session = item.get("data_status") == "장중 잠정"
+    if ftd["date"] == item.get("last_date"):
+        return ("장중 잠정 FTD", "provisional") if provisional_session else ("새 FTD", "new")
+    if provisional_session and ftd.get("age_sessions") == 1:
+        return "새 FTD", "new"
+    return "FTD 유효", "active"
+
+
+def ftd_badge(status: tuple[str, str] | None) -> str:
+    if status is None:
+        return ""
+    label, tone = status
+    return f'<span class="ftd-badge {tone}">{label}</span>'
+
+
 def render_market_card(item: dict[str, Any]) -> None:
     if item.get("error"):
         st.subheader(item["name"])
         st.error(item["error"])
         return
 
-    ftd = item.get("follow_through")
+    ftd_status = ftd_display_status(item)
+    ftd = item.get("follow_through") if ftd_status else None
     ftd_summary = (
         f"{ftd['date']} · {ftd['day_number']}일차 · {ftd.get('quality', '기존 신호')}"
         if ftd
@@ -174,6 +194,7 @@ def render_market_card(item: dict[str, Any]) -> None:
             </div>
             <div class="badge-stack">
               {data_source_badge(item)}
+              {ftd_badge(ftd_status)}
               <span class="regime-badge" style="{badge_style(item["regime"])}">{item["regime"]}</span>
             </div>
           </div>
@@ -210,6 +231,15 @@ def render_market_card(item: dict[str, Any]) -> None:
         st.caption(ftd_quality_reason)
     else:
         st.caption("팔로우쓰루데이: 최근 랠리 시도 이후 확인 안 됨")
+    invalidation = item.get("last_ftd_invalidation")
+    if invalidation:
+        is_provisional = (
+            item.get("data_status") == "장중 잠정"
+            and invalidation["date"] == item.get("last_date")
+        )
+        label = "FTD 무효화 잠정" if is_provisional else "최근 FTD 무효화"
+        with st.expander(label):
+            st.write(f"발생일 {invalidation['ftd_date']} · {invalidation['reason']}")
     st.caption(
         f"거래량 기준 {item['volume_ticker']} · "
         f"{item.get('distribution_scope', '최근 25거래일')} · "
@@ -286,6 +316,7 @@ def render_consensus_card(item: dict[str, Any]) -> None:
             </div>
             <div class="badge-stack">
               {data_source_badge(item)}
+              {ftd_badge(ftd_display_status(item))}
               <span class="regime-badge" style="{badge_style(consensus["opinion"])}">{consensus["opinion"]}</span>
             </div>
           </div>
@@ -611,6 +642,42 @@ def dashboard() -> None:
             align-items:flex-end;
             gap:6px;
         }
+        .ftd-badge {
+            padding:4px 8px;
+            border-radius:6px;
+            background:#e7f6f2;
+            color:#135a4f;
+            font-size:12px;
+            font-weight:750;
+            white-space:nowrap;
+        }
+        .ftd-badge.new { background:#126458; color:#fff; font-weight:850; }
+        .ftd-badge.provisional { background:#fff4de; color:#805116; }
+        .ftd-monitor {
+            padding:14px 16px;
+            border:1px solid #c5e3dc;
+            border-left:4px solid #63a99b;
+            border-radius:8px;
+            background:#f4fbf9;
+        }
+        .ftd-monitor.fresh { background:#e6f7f2; border-left-color:#126458; }
+        .ftd-monitor h2 { margin:0; padding:0 0 6px; color:#134e43; font-size:18px; }
+        .ftd-monitor.fresh h2 { font-size:21px; font-weight:850; }
+        .ftd-monitor ul { margin:0; padding:0; list-style:none; }
+        .ftd-monitor li {
+            display:flex;
+            align-items:baseline;
+            flex-wrap:wrap;
+            gap:4px 10px;
+            padding:6px 0;
+            color:#355c55;
+            font-size:13px;
+            line-height:1.55;
+            overflow-wrap:anywhere;
+        }
+        .ftd-monitor li + li { border-top:1px solid #c5e3dc; }
+        .ftd-monitor .regime-badge { padding:2px 6px; font-size:12px; }
+        .ftd-monitor strong { color:#173c35; }
         .source-badge {
             border-radius:999px;
             padding:4px 8px;
@@ -863,6 +930,7 @@ def build_overview(items: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def render_overview_tab(items: list[dict[str, Any]], overview: dict[str, Any]) -> None:
+    render_ftd_overview(items)
     st.markdown(
         f"""
         <div class="summary-card">
@@ -881,6 +949,34 @@ def render_overview_tab(items: list[dict[str, Any]], overview: dict[str, Any]) -
                 render_consensus_card(item)
 
     render_overview_guide()
+
+
+def render_ftd_overview(items: list[dict[str, Any]]) -> None:
+    rows = []
+    has_new = False
+    for item in items:
+        status = ftd_display_status(item)
+        if status is None:
+            continue
+        has_new = has_new or status[1] == "new"
+        ftd = item["follow_through"]
+        opinion = item["regime"]
+        reason = f'<span>{escape(card_explanation(item))}</span>' if opinion != "매수 우위" else ""
+        rows.append(
+            f'<li><strong>{escape(item["name"])}</strong>{ftd_badge(status)}'
+            f'<span>{escape(ftd["date"])} 발생</span>'
+            f'<span class="regime-badge" style="{badge_style(opinion)}">{escape(opinion)}</span>'
+            f'{reason}</li>'
+        )
+    if not rows:
+        return
+    title = "새 팔로우쓰루데이" if has_new else "팔로우쓰루데이"
+    tone = " fresh" if has_new else ""
+    st.markdown(
+        f'<section class="ftd-monitor{tone}"><h2>{title}</h2><ul>{"".join(rows)}</ul></section>',
+        unsafe_allow_html=True,
+    )
+    st.button("FTD 상세 보기", key="ftd_overview_detail", on_click=set_active_tab, args=("oneil",))
 
 
 def render_overview_guide() -> None:

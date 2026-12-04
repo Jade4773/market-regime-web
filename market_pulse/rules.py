@@ -32,7 +32,7 @@ def analyze_index(meta: dict[str, str], history: pd.DataFrame) -> dict[str, Any]
     if len(df) < 60:
         raise ValueError("not enough history")
 
-    rally, follow_through = find_active_market_cycle(
+    rally, follow_through, last_ftd_invalidation = find_active_market_cycle(
         df,
         meta.get("ftd_min_gain_pct", SETTINGS.ftd_min_gain_pct),
     )
@@ -102,6 +102,7 @@ def analyze_index(meta: dict[str, str], history: pd.DataFrame) -> dict[str, Any]
         "explanation": explanation,
         "rally": rally,
         "follow_through": follow_through,
+        "last_ftd_invalidation": last_ftd_invalidation,
         "ftd_min_gain_pct": meta.get("ftd_min_gain_pct", SETTINGS.ftd_min_gain_pct),
         "distribution_count": active_count,
         "distribution_cluster_count": cluster_count,
@@ -655,11 +656,12 @@ def find_rally_attempt(df: pd.DataFrame) -> dict[str, Any] | None:
 
 def find_active_market_cycle(
     df: pd.DataFrame, min_gain_pct: float
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, str] | None]:
     active_pos = None
     reset_count = 0
     last_reset_reason = None
     follow_through = None
+    last_ftd_invalidation = None
     distribution_positions: list[int] = []
 
     for pos in range(1, len(df)):
@@ -696,6 +698,12 @@ def find_active_market_cycle(
                 distribution_reset,
                 active_distribution_count,
             )
+            if follow_through:
+                last_ftd_invalidation = {
+                    "ftd_date": follow_through["date"],
+                    "date": row.name.strftime("%Y-%m-%d"),
+                    "reason": last_reset_reason,
+                }
             active_pos = pos if starts_rally else None
             follow_through = None
             continue
@@ -709,8 +717,9 @@ def find_active_market_cycle(
             follow_through = build_follow_through(df, active_pos, pos, min_gain_pct)
 
     if active_pos is None:
-        return None, None
-    return build_rally_attempt(df, active_pos, reset_count, last_reset_reason), follow_through
+        return None, None, last_ftd_invalidation
+    rally = build_rally_attempt(df, active_pos, reset_count, last_reset_reason)
+    return rally, follow_through, last_ftd_invalidation
 
 
 def reset_reason(
@@ -848,6 +857,7 @@ def build_follow_through(
         "required_gain_pct": min_gain_pct,
         "day_number": day_number,
         "position": ftd_pos,
+        "age_sessions": len(df) - 1 - ftd_pos,
         "close": float(row["Close"]),
         "is_active": True,
         "quality": quality,
